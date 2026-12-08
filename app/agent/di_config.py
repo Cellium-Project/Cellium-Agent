@@ -195,6 +195,10 @@ def setup_agent_di(
     flash_mode = _cfg.get("agent.flash_mode", False)
     if memory_dir is None:
         memory_dir = _cfg.get("memory.memory_dir", "memory")
+    memory_dir = os.path.expanduser(str(memory_dir or "memory"))
+    if not os.path.isabs(memory_dir):
+        from app.core.util.runtime_paths import resolve_dir_writable
+        memory_dir = os.path.normpath(os.path.join(resolve_dir_writable(), memory_dir))
     allow_sensitive_store = _cfg.get("memory.allow_sensitive_store", False)
 
     _client_logger = logging.getLogger("app.client")

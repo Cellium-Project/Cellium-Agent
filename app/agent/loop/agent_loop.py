@@ -313,6 +313,7 @@ class AgentLoop:
         self._compact_enabled = bool(session_config.get("enabled", True))
         self._compact_hint_pending = False
         self._compact_tool_misses = 0
+        self._last_context_tokens = 0
 
         # 循环控制器
         self._loop_controller = LoopController(
@@ -861,6 +862,32 @@ class AgentLoop:
                 pass
 
         return False, "", content
+
+    def _resolve_token_budget(self) -> int:
+        llm = getattr(self, "llm", None)
+        cw = (
+            getattr(llm, "effective_context_window", 0)
+            or getattr(llm, "context_window", 0)
+            or 0
+        )
+        try:
+            cw = int(cw)
+        except (TypeError, ValueError):
+            cw = 0
+        return cw if cw > 0 else 1000000
+
+    def _compact_token_threshold(self) -> int:
+        try:
+            return int(self._session_compactor.compact_threshold())
+        except Exception:
+            return 0
+
+    def _sync_context_pressure(self) -> None:
+        if not self._loop_state:
+            return
+        self._loop_state.token_budget = self._resolve_token_budget()
+        self._loop_state.context_tokens = int(getattr(self, "_last_context_tokens", 0) or 0)
+        self._loop_state.compact_token_threshold = self._compact_token_threshold()
 
     def _resolve_runtime_max_tokens(self, constraint: Any) -> Optional[int]:
         """将控制约束映射为真正的 LLM 输出限制"""
@@ -1429,6 +1456,7 @@ class AgentLoop:
                 max_iterations=self.max_iterations,
                 user_input=user_input,
                 available_tools=list(self.tools.keys()),
+                token_budget=self._resolve_token_budget(),
             )
 
             # 重置 GenePostSession 评分状态（跨会话隔离）
@@ -1612,6 +1640,7 @@ class AgentLoop:
                     last_trace = tool_traces[-1] if tool_traces else None
                     self._loop_state.last_tool_result = last_trace.get("result") if isinstance(last_trace, dict) else None
                     self._loop_state.elapsed_ms = int((time.time() - start_time) * 1000)
+                    self._sync_context_pressure()
 
                     # 获取决策
                     decision = self.control_loop.step(self._loop_state)
@@ -1664,6 +1693,7 @@ class AgentLoop:
                 if self.heuristics:
                     token_usage_dict = None
                     if self._loop_state:
+                        self._sync_context_pressure()
                         token_usage_dict = {"total": self._loop_state.tokens_used}
                     context = self.heuristics.build_context(
                         session_id=effective_session,
@@ -1673,6 +1703,9 @@ class AgentLoop:
                         user_input=user_input,
                         token_usage=token_usage_dict,
                         elapsed_ms=int((time.time() - start_time) * 1000),
+                        token_budget=self._resolve_token_budget(),
+                        context_tokens=int(getattr(self, "_last_context_tokens", 0) or 0),
+                        compact_token_threshold=self._compact_token_threshold(),
                     )
 
                     features_from_control = self._loop_state.features if self.control_loop else None
@@ -1826,8 +1859,10 @@ class AgentLoop:
                            iteration, len(llm_messages), len(tool_defs))
 
                 _tokens = self._session_compactor.token_usage(
-                    effective_memory, current_messages=llm_messages, tools_count=len(tool_defs)
+                    effective_memory, current_messages=llm_messages,
+                    tools_count=len(tool_defs), tools=tool_defs,
                 )
+                self._last_context_tokens = int(_tokens or 0)
                 _over_window = self._session_compactor.is_over_window_tokens(_tokens)
                 _need_compact = _over_window or (
                     self._compact_enabled
@@ -2159,6 +2194,7 @@ class AgentLoop:
 
                         # 执行 ControlLoop 决策（flash_mode 下跳过）
                         if self._loop_state and self.control_loop:
+                            self._sync_context_pressure()
                             decision = self.control_loop.step(self._loop_state)
                             if decision.should_stop:
                                 logger.info("[AgentLoop] ControlLoop 决定终止循环")
@@ -2236,6 +2272,7 @@ class AgentLoop:
                                 _args = _tc.arguments or {}
                                 if str(_args.get("command") or "").strip() == "compact":
                                     self._compact_tool_misses = 0
+                                    self._session_compactor.invalidate_token_anchor()
                         except Exception:
                             pass
 
@@ -2500,8 +2537,10 @@ class AgentLoop:
 
                     # 会话笔记压缩（在下一次迭代开始时执行）
                     _tokens = self._session_compactor.token_usage(
-                        effective_memory, current_messages=llm_messages, tools_count=len(tool_defs)
+                        effective_memory, current_messages=llm_messages,
+                        tools_count=len(tool_defs), tools=tool_defs,
                     )
+                    self._last_context_tokens = int(_tokens or 0)
                     _over_window = self._session_compactor.is_over_window_tokens(_tokens)
                     if _over_window or (self._compact_enabled and not self.flash_mode and not is_gene_processing and self._session_compactor.should_compact_tokens(_tokens)):
                         self._session_compactor.request_compact(fallback=_over_window)

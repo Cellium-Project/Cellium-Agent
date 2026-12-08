@@ -58,8 +58,12 @@ class SessionNotes:
 
     def __init__(self, session_id: str, notes_dir: str = None):
         self.session_id = session_id
-        if not notes_dir:
-            from app.core.util.runtime_paths import resolve_dir_writable
+        from app.core.util.runtime_paths import resolve_dir_writable
+        if notes_dir:
+            notes_dir = os.path.expanduser(str(notes_dir))
+            if not os.path.isabs(notes_dir):
+                notes_dir = os.path.normpath(os.path.join(resolve_dir_writable(), notes_dir))
+        else:
             notes_dir = os.path.join(resolve_dir_writable("memory"), "notes")
         self.notes_dir = notes_dir
         safe_id = session_id.replace(":", "_").replace("/", "_").replace("\\", "_")

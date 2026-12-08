@@ -201,19 +201,24 @@ class SessionCompactor:
         memory: "MemoryManager",
         current_messages: List[Dict] = None,
         tools_count: int = 0,
+        tools: List[Dict] = None,
     ) -> int:
         if current_messages is not None:
-            if self.llm is not None and hasattr(self.llm, "estimate_tokens_calibrated"):
-                token_count = self.llm.estimate_tokens_calibrated(current_messages)
+            if self.llm is not None and hasattr(self.llm, "estimate_context_tokens"):
+                token_count = self.llm.estimate_context_tokens(current_messages, tools)
+                if not tools and tools_count:
+                    token_count += tools_count * 150
+            elif self.llm is not None and hasattr(self.llm, "estimate_tokens_calibrated"):
+                token_count = self.llm.estimate_tokens_calibrated(current_messages, tools)
+                if not tools and tools_count:
+                    token_count += tools_count * 150
             else:
-                from app.agent.llm.engine import _estimate_messages_tokens
+                from app.agent.llm.engine import (
+                    _estimate_messages_tokens,
+                    _estimate_tools_tokens,
+                )
                 token_count = _estimate_messages_tokens(current_messages)
-            if tools_count:
-                token_count += tools_count * 150
-            if self.llm is not None and hasattr(self.llm, "get_last_prompt_tokens"):
-                actual = self.llm.get_last_prompt_tokens()
-                if actual > token_count:
-                    token_count = actual
+                token_count += _estimate_tools_tokens(tools) if tools else tools_count * 150
         else:
             token_count = self._estimate_tokens(memory)
         return token_count
@@ -223,11 +228,27 @@ class SessionCompactor:
         memory: "MemoryManager",
         current_messages: List[Dict] = None,
         tools_count: int = 0,
+        tools: List[Dict] = None,
     ) -> bool:
         """检查是否需要压缩"""
         return self.should_compact_tokens(
-            self.token_usage(memory, current_messages=current_messages, tools_count=tools_count)
+            self.token_usage(
+                memory,
+                current_messages=current_messages,
+                tools_count=tools_count,
+                tools=tools,
+            )
         )
+
+    SAFETY_RESERVE = 8192
+
+    def _output_reserve(self) -> int:
+        out = getattr(self.llm, "effective_max_tokens", 0) or 0
+        try:
+            out = int(out)
+        except (TypeError, ValueError):
+            out = 0
+        return max(0, out) + self.SAFETY_RESERVE
 
     def compact_threshold(self) -> int:
         """触发压缩的 token 阈值：窗口已知时按窗口 × compact_ratio 自适应，显式配置仅作兜底"""
@@ -237,7 +258,7 @@ class SessionCompactor:
             or 0
         )
         if cw > 0:
-            return max(1, int(cw * self.compact_ratio))
+            return max(1, min(int(cw * self.compact_ratio), cw - self._output_reserve()))
         return self._explicit_threshold or self.token_threshold
 
     def should_compact_tokens(self, token_count: int) -> bool:
@@ -258,22 +279,30 @@ class SessionCompactor:
         return False
 
     def _estimate_tokens(self, memory: "MemoryManager") -> int:
-        if self.llm and hasattr(self.llm, "get_last_prompt_tokens"):
-            actual = self.llm.get_last_prompt_tokens()
-            if actual > 0:
-                return actual
+        if self.llm and hasattr(self.llm, "estimate_context_tokens"):
+            return self.llm.estimate_context_tokens(memory.messages)
         from app.agent.llm.engine import _estimate_messages_tokens
         return _estimate_messages_tokens(memory.messages)
+
+    def invalidate_token_anchor(self):
+        if self.llm is not None and hasattr(self.llm, "reset_last_prompt_tokens"):
+            self.llm.reset_last_prompt_tokens()
 
     def is_over_window(
         self,
         memory: "MemoryManager",
         current_messages: List[Dict] = None,
         tools_count: int = 0,
+        tools: List[Dict] = None,
     ) -> bool:
         """估算输入是否已达到上下文窗口"""
         return self.is_over_window_tokens(
-            self.token_usage(memory, current_messages=current_messages, tools_count=tools_count)
+            self.token_usage(
+                memory,
+                current_messages=current_messages,
+                tools_count=tools_count,
+                tools=tools,
+            )
         )
 
     def is_over_window_tokens(self, token_count: int) -> bool:

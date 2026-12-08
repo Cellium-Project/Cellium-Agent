@@ -50,6 +50,9 @@ class AgentLoopIntegration:
         token_usage: Dict = None,
         elapsed_ms: int = 0,
         available_tools: List[str] = None,
+        token_budget: int = 0,
+        context_tokens: int = 0,
+        compact_token_threshold: int = 0,
     ) -> EvaluationContext:
         """
         构建评估上下文
@@ -79,7 +82,9 @@ class AgentLoopIntegration:
             tool_call_history=all_calls,
             available_tools=available_tools or [],
             total_tokens_used=token_usage.get("total", 0) if token_usage else 0,
-            token_budget=1000000,
+            token_budget=int(token_budget) if token_budget and int(token_budget) > 0 else 1000000,
+            context_tokens=int(context_tokens or 0),
+            compact_token_threshold=int(compact_token_threshold or 0),
             elapsed_ms=elapsed_ms,
             user_input=user_input,
             last_tool_result=last_result,

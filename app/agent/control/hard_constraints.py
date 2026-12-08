@@ -44,7 +44,11 @@ class FailureConditionBuilder:
     """Failure Conditions 构建器"""
 
     @staticmethod
-    def build(features: Optional[Any] = None, thresholds: Optional[Dict[str, float]] = None) -> str:
+    def build(
+        features: Optional[Any] = None,
+        thresholds: Optional[Dict[str, float]] = None,
+        compression_requested: bool = False,
+    ) -> str:
         """
         构建 failure condition 文本
 
@@ -73,7 +77,7 @@ class FailureConditionBuilder:
                 conditions.append("You produce identical repeated output")
 
             # 上下文压力
-            if hasattr(features, 'context_saturation') and features.context_saturation > 0.75:
+            if compression_requested and hasattr(features, 'context_saturation') and features.context_saturation > 0.75:
                 conditions.append("You ignore context compression request")
 
         if not conditions:
@@ -246,6 +250,15 @@ class HardConstraintRenderer:
         self.max_output_tokens = max_output_tokens
         self.thresholds = thresholds or {}
 
+    @staticmethod
+    def _compression_requested(state: Optional["LoopState"]) -> bool:
+        if not state:
+            return False
+        threshold = int(getattr(state, "compact_token_threshold", 0) or 0)
+        if threshold <= 0:
+            return False
+        return int(getattr(state, "context_tokens", 0) or 0) >= threshold
+
     def render(
         self,
         decision: ControlDecision,
@@ -255,7 +268,9 @@ class HardConstraintRenderer:
         action = decision.action_type
 
         # 构建 failure condition
-        failure_conditions = FailureConditionBuilder.build(features, self.thresholds)
+        failure_conditions = FailureConditionBuilder.build(
+            features, self.thresholds, self._compression_requested(state)
+        )
 
         # 构建禁止/推荐项
         forbidden, preferred = self._build_constraints(state, features)

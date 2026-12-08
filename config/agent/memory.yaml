@@ -1,6 +1,6 @@
 memory:
   section: memory
-  memory_dir: memory
+  memory_dir: memory           # 相对路径基于数据根（绿色版=项目目录，pip=用户数据目录）
   archive_backend: sqlite
   archive_dual_write: false
   short_term:

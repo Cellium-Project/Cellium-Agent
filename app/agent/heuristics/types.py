@@ -81,6 +81,8 @@ class EvaluationContext:
     available_tools: List[str] = field(default_factory=list)
     total_tokens_used: int = 0
     token_budget: int = 1000000
+    context_tokens: int = 0
+    compact_token_threshold: int = 0
     elapsed_ms: int = 0
     user_input: str = ""
     last_tool_result: Optional[Dict] = None

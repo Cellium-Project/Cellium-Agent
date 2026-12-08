@@ -3,6 +3,7 @@
 
 import json
 import asyncio
+import hashlib
 import logging
 import re
 import time
@@ -94,8 +95,8 @@ def _estimate_tokens(text: str) -> int:
     粗略估算文本的 token 数
 
     规则:
-      - 中文 ≈ 1.5~2 字符/token（取 1.75）
-      - 英文 ≈ 4 字符/token（标准 BPE 平均值）
+      - 中文 ≈ 1.5 字符/token
+      - 英文 ≈ 3.8 字符/token（标准 BPE 平均值）
       - 混合文本按比例加权
       - 误差范围 ±20%，仅用于超限预警，不用于精确计费
     """
@@ -107,36 +108,81 @@ def _estimate_tokens(text: str) -> int:
                         '\uff00' <= c <= '\uffef')
     other_chars = len(text) - chinese_chars
 
-    # 中文 ~1.75 char/token, 其他 ~4 char/token
-    return int(chinese_chars / 1.75 + other_chars / 4.0) + 1
+    return int(chinese_chars / 1.5 + other_chars / 3.8) + 1
 
 
 _MSG_TOKEN_MEMO: Dict[tuple, int] = {}
 _MSG_TOKEN_MEMO_MAX = 8192
+_TOOLS_TOKEN_MEMO: Dict[bytes, int] = {}
+_TOOLS_TOKEN_MEMO_MAX = 64
+
+
+def _hash_text(text: str) -> bytes:
+    return hashlib.blake2b(text.encode("utf-8", "ignore"), digest_size=16).digest()
 
 
 def _message_token_key(msg: Dict) -> tuple:
-    """消息 token 缓存的键：内容字符串哈希在 Python 侧有缓存，重复计算近似 O(1)"""
     content = msg.get("content")
     if isinstance(content, list):
-        parts = tuple(
-            (str(p.get("type", "")), hash(str(p.get("text", ""))), len(str(p.get("text", ""))))
-            for p in content if isinstance(p, dict)
-        )
-        ck = ("list", parts)
+        parts = []
+        for p in content:
+            if not isinstance(p, dict):
+                continue
+            t = str(p.get("text", ""))
+            parts.append((str(p.get("type", "")), _hash_text(t), len(t)))
+        ck = ("list", tuple(parts))
     else:
         s = str(content or "")
-        ck = ("str", hash(s), len(s))
+        ck = ("str", _hash_text(s), len(s))
     tcs = msg.get("tool_calls") or ()
     tc_key = tuple(
         (
             str(tc.get("id", "")),
             str((tc.get("function") or {}).get("name", "")),
-            hash(str((tc.get("function") or {}).get("arguments", ""))),
+            _hash_text(str((tc.get("function") or {}).get("arguments", ""))),
         )
         for tc in tcs if isinstance(tc, dict)
     )
-    return (msg.get("role", ""), ck, tc_key)
+    rc = str(msg.get("reasoning_content") or "")
+    rk = (_hash_text(rc), len(rc)) if rc else (b"", 0)
+    return (msg.get("role", ""), ck, tc_key, rk)
+
+
+def _messages_signature(messages: List[Dict]) -> bytes:
+    h = hashlib.blake2b(digest_size=16)
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        h.update(repr(_message_token_key(msg)).encode("utf-8", "ignore"))
+    return h.digest()
+
+
+def _tools_signature(tools) -> bytes:
+    if not tools:
+        return b""
+    try:
+        blob = json.dumps(tools, ensure_ascii=False, sort_keys=True, default=str)
+    except Exception:
+        blob = repr(tools)
+    return _hash_text(blob)
+
+
+def _estimate_tools_tokens(tools) -> int:
+    if not tools:
+        return 0
+    try:
+        blob = json.dumps(tools, ensure_ascii=False, sort_keys=True, default=str)
+    except Exception:
+        return len(tools) * 150
+    key = _hash_text(blob)
+    hit = _TOOLS_TOKEN_MEMO.get(key)
+    if hit is not None:
+        return hit
+    total = _estimate_tokens(blob) + len(tools) * 4
+    if len(_TOOLS_TOKEN_MEMO) >= _TOOLS_TOKEN_MEMO_MAX:
+        _TOOLS_TOKEN_MEMO.clear()
+    _TOOLS_TOKEN_MEMO[key] = total
+    return total
 
 
 def _estimate_one_message_tokens(msg: Dict) -> int:
@@ -159,13 +205,18 @@ def _estimate_one_message_tokens(msg: Dict) -> int:
     else:
         total += _estimate_tokens(content) + 4
 
+    reasoning = msg.get("reasoning_content")
+    if reasoning:
+        total += _estimate_tokens(str(reasoning))
+
     for tc in msg.get("tool_calls") or []:
         if isinstance(tc, dict):
             fn = tc.get("function", {})
             total += _estimate_tokens(fn.get("name", "")) + _estimate_tokens(fn.get("arguments", "")) + 4
 
     if len(_MSG_TOKEN_MEMO) >= _MSG_TOKEN_MEMO_MAX:
-        _MSG_TOKEN_MEMO.clear()
+        for old_key in list(_MSG_TOKEN_MEMO)[: _MSG_TOKEN_MEMO_MAX // 4]:
+            _MSG_TOKEN_MEMO.pop(old_key, None)
     _MSG_TOKEN_MEMO[key] = total
     return total
 
@@ -272,6 +323,11 @@ class OpenAICompatibleEngine(BaseLLMEngine):
         self._actual_token_ratio = None
         self._last_prompt_tokens = 0  # 上一次 API 返回的实际 prompt tokens
         self._max_prompt_tokens = 0   # 历史最大实测 prompt tokens
+        self._anchor_tokens = 0
+        self._anchor_len = -1
+        self._anchor_sig = b""
+        self._anchor_tools_sig = b""
+        self._window_warned = False
 
         self._explicit_max_tokens = max_tokens
 
@@ -293,16 +349,34 @@ class OpenAICompatibleEngine(BaseLLMEngine):
     def get_last_prompt_tokens(self) -> int:
         return self._last_prompt_tokens
 
-    def _record_prompt_tokens(self, n: int) -> None:
+    def _record_prompt_tokens(self, n: int, messages: List[Dict] = None, tools: List = None) -> None:
         n = int(n or 0)
         if n <= 0:
             return
         self._last_prompt_tokens = n
         if n > self._max_prompt_tokens:
             self._max_prompt_tokens = n
+        if messages is not None:
+            self._anchor_tokens = n
+            self._anchor_len = len(messages)
+            self._anchor_sig = _messages_signature(messages)
+            self._anchor_tools_sig = _tools_signature(tools)
+        cw = getattr(self._model_info, "context_window", 0) or 0
+        if cw > 0 and n > cw and not getattr(self, "_window_warned", False):
+            self._window_warned = True
+            logger.warning(
+                "[LLM] 实测 prompt tokens=%d 超过配置的 context_window=%d，"
+                "说明窗口配置偏小，已按实测值临时放宽；请修正模型配置",
+                n, cw,
+            )
 
     def reset_last_prompt_tokens(self):
         self._last_prompt_tokens = 0
+        self._max_prompt_tokens = 0
+        self._anchor_tokens = 0
+        self._anchor_len = -1
+        self._anchor_sig = b""
+        self._anchor_tools_sig = b""
 
     @property
     def context_window(self) -> int:
@@ -313,21 +387,40 @@ class OpenAICompatibleEngine(BaseLLMEngine):
         cw = self._model_info.context_window or 0
         peak = max(self._last_prompt_tokens or 0, self._max_prompt_tokens or 0)
         if cw > 0 and peak > cw:
-            return int(peak * 1.25)
+            return peak
         return cw
 
     @property
     def effective_max_tokens(self) -> int:
         return self._model_info.max_output_tokens
 
+    def estimate_tokens_raw(self, messages: List[Dict], tools: List = None) -> int:
+        return _estimate_messages_tokens(messages) + _estimate_tools_tokens(tools)
+
     def estimate_tokens_calibrated(self, messages: List[Dict], tools: List = None) -> int:
         """估算 token 数"""
-        est = _estimate_messages_tokens(messages)
-        if tools:
-            est += len(tools) * 150
+        est = self.estimate_tokens_raw(messages, tools)
         if self._actual_token_ratio and self._actual_token_ratio > 0:
             est = int(est * self._actual_token_ratio)
         return est
+
+    def _anchor_valid(self, messages: List[Dict], tools: List = None) -> bool:
+        if self._anchor_tokens <= 0 or self._anchor_len <= 0:
+            return False
+        if not messages or len(messages) < self._anchor_len:
+            return False
+        if _messages_signature(messages[: self._anchor_len]) != self._anchor_sig:
+            return False
+        return _tools_signature(tools) == self._anchor_tools_sig
+
+    def estimate_context_tokens(self, messages: List[Dict], tools: List = None) -> int:
+        if not self._anchor_valid(messages, tools):
+            return self.estimate_tokens_calibrated(messages, tools)
+        tail = messages[self._anchor_len:]
+        if not tail:
+            return self._anchor_tokens
+        ratio = self._actual_token_ratio if (self._actual_token_ratio and self._actual_token_ratio > 0) else 1.0
+        return int(self._anchor_tokens + _estimate_messages_tokens(tail) * ratio)
 
     @property
     def max_tokens(self) -> int:
@@ -598,9 +691,13 @@ class OpenAICompatibleEngine(BaseLLMEngine):
                 )
 
         if parsed.usage:
-            self._calibrate_from_usage(parsed.usage, req_tokens)
+            self._calibrate_from_usage(
+                parsed.usage,
+                self.estimate_tokens_raw(effective_messages, tools),
+                effective_messages, tools,
+            )
         elif req_tokens > 0:
-            self._record_prompt_tokens(req_tokens)
+            self._record_prompt_tokens(req_tokens, effective_messages, tools)
 
         return parsed
 
@@ -835,13 +932,16 @@ class OpenAICompatibleEngine(BaseLLMEngine):
                 interrupted=interrupted,
             )
             if usage:
-                self._calibrate_from_usage(usage, req_tokens)
+                self._calibrate_from_usage(
+                    usage,
+                    self.estimate_tokens_raw(params.get("messages"), params.get("tools")),
+                    params.get("messages"), params.get("tools"),
+                )
             else:
-                # API 未返回 usage 时，用校准后的估算值兜底
-                if self._actual_token_ratio and self._actual_token_ratio > 0:
-                    self._record_prompt_tokens(int(req_tokens * self._actual_token_ratio))
-                elif req_tokens > 0:
-                    self._record_prompt_tokens(req_tokens)
+                if req_tokens > 0:
+                    self._record_prompt_tokens(
+                        req_tokens, params.get("messages"), params.get("tools")
+                    )
             logger.info(
                 "[LLM] <<< 流式完成 | model=%s | content长度=%d | tool_calls=%d | finish_reason=%s",
                 self.model, len(response.content or ""), len(calls), response.finish_reason,
@@ -942,12 +1042,16 @@ class OpenAICompatibleEngine(BaseLLMEngine):
                 interrupted=interrupted,
             )
             if usage:
-                self._calibrate_from_usage(usage, req_tokens)
+                self._calibrate_from_usage(
+                    usage,
+                    self.estimate_tokens_raw(params.get("messages"), params.get("tools")),
+                    params.get("messages"), params.get("tools"),
+                )
             else:
-                if self._actual_token_ratio and self._actual_token_ratio > 0:
-                    self._record_prompt_tokens(int(req_tokens * self._actual_token_ratio))
-                elif req_tokens > 0:
-                    self._record_prompt_tokens(req_tokens)
+                if req_tokens > 0:
+                    self._record_prompt_tokens(
+                        req_tokens, params.get("messages"), params.get("tools")
+                    )
             logger.info(
                 "[LLM] <<< 流式完成 | model=%s | content长度=%d | tool_calls=%d | finish_reason=%s",
                 self.model, len(response.content or ""), len(calls), response.finish_reason,
@@ -1162,30 +1266,37 @@ class OpenAICompatibleEngine(BaseLLMEngine):
             _VERIFY_CACHE[cache_key] = True 
             return True  
 
-    def _calibrate_from_usage(self, actual_usage: Dict, estimated_input: int):
-        prompt_tokens = actual_usage.get("prompt_tokens", 0)
+    def _calibrate_from_usage(
+        self,
+        actual_usage: Dict,
+        estimated_input: int,
+        messages: List[Dict] = None,
+        tools: List = None,
+    ):
+        prompt_tokens = int(actual_usage.get("prompt_tokens", 0) or 0)
         if prompt_tokens > 0:
-            self._record_prompt_tokens(prompt_tokens)
-
-        if self._calibrated:
-            return
+            self._record_prompt_tokens(prompt_tokens, messages, tools)
 
         if prompt_tokens <= 0 or estimated_input <= 0:
             return
 
-        ratio = prompt_tokens / estimated_input
-        self._actual_token_ratio = ratio
+        ratio = max(0.4, min(3.0, prompt_tokens / estimated_input))
+        prev = self._actual_token_ratio
+        if prev and prev > 0:
+            self._actual_token_ratio = prev * 0.7 + ratio * 0.3
+        else:
+            self._actual_token_ratio = ratio
         self._calibrated = True
 
         if 0.8 <= ratio <= 1.3:
-            logger.debug("[LLM] Token 校准完成 | 估算=%d | 实际=%d | 比值=%.2fx",
-                        estimated_input, prompt_tokens, ratio)
+            logger.debug("[LLM] Token 校准 | 估算=%d | 实际=%d | 本次比值=%.2fx | 滑动比值=%.2fx",
+                         estimated_input, prompt_tokens, ratio, self._actual_token_ratio)
         elif 0.5 <= ratio <= 2.0:
-            logger.info("[LLM] Token 校准完成 | 估算=%d | 实际=%d | 比值=%.2fx | 已自动校准",
-                        estimated_input, prompt_tokens, ratio)
+            logger.info("[LLM] Token 校准 | 估算=%d | 实际=%d | 本次比值=%.2fx | 滑动比值=%.2fx",
+                        estimated_input, prompt_tokens, ratio, self._actual_token_ratio)
         else:
-            logger.warning("[LLM] Token 校准完成 | 估算=%d | 实际=%d | 比值=%.2fx | 偏差较大，建议检查 model 配置",
-                        estimated_input, prompt_tokens, ratio)
+            logger.warning("[LLM] Token 校准 | 估算=%d | 实际=%d | 本次比值=%.2fx | 滑动比值=%.2fx | 偏差较大，建议检查 model 配置",
+                           estimated_input, prompt_tokens, ratio, self._actual_token_ratio)
 
 
 # ============================================================

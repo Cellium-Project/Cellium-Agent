@@ -91,6 +91,8 @@ class LoopState:
     last_prompt_tokens: int = 0 
     total_completion_tokens: int = 0  
     token_budget: int = 1000000
+    context_tokens: int = 0
+    compact_token_threshold: int = 0
     token_budget_warn_ratio: float = 0.7
     token_budget_compress_ratio: float = 0.5
     token_budget_redirect_ratio: float = 0.85

@@ -145,16 +145,27 @@ class TokenBudgetRule(BaseRule):
                 metadata={"ratio": ratio, "tokens_used": context.total_tokens_used, "stage": "warn"},
             )
 
-        elif ratio >= compress_threshold:
+        elif self._need_compress(context, ratio, compress_threshold):
             return RuleEvaluationResult(
                 matched=True,
                 action=DecisionAction.RECOMMEND,
                 score=0.50,
-                reason=f"Token 使用量过半 ({ratio:.0%})，建议压缩上下文",
+                reason=f"上下文已达压缩阈值 ({ratio:.0%})，建议压缩上下文",
                 metadata={"ratio": ratio, "tokens_used": context.total_tokens_used, "stage": "compress"},
             )
 
         return RuleEvaluationResult.not_matched()
+
+    def _need_compress(
+        self,
+        context: EvaluationContext,
+        ratio: float,
+        compress_threshold: float,
+    ) -> bool:
+        threshold_tokens = int(getattr(context, "compact_token_threshold", 0) or 0)
+        if threshold_tokens > 0:
+            return int(getattr(context, "context_tokens", 0) or 0) >= threshold_tokens
+        return ratio >= compress_threshold
 
 
 class EmptyResultChainRule(BaseRule):

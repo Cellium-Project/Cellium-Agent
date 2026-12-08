@@ -412,19 +412,52 @@ class TestTokenCacheAndWindow(unittest.TestCase):
         v2 = _estimate_messages_tokens(msgs)
         self.assertGreater(v2, v1)
 
-    def test_effective_window_keeps_peak_after_reset(self):
+    def test_effective_window_clears_peak_after_reset(self):
         e = OpenAICompatibleEngine.__new__(OpenAICompatibleEngine)
         e._model_info = SimpleNamespace(context_window=200000)
         e._last_prompt_tokens = 0
         e._max_prompt_tokens = 0
+        e._anchor_tokens = 0
+        e._anchor_len = -1
+        e._anchor_sig = b""
+        e._anchor_tools_sig = b""
+        e._window_warned = False
         self.assertEqual(e.effective_context_window, 200000)
 
         e._record_prompt_tokens(605300)
-        peak = int(605300 * 1.25)
-        self.assertEqual(e.effective_context_window, peak)
+        self.assertEqual(e.effective_context_window, 605300)
 
         e.reset_last_prompt_tokens()
-        self.assertEqual(e.effective_context_window, peak, "reset 不应让窗口回落")
+        self.assertEqual(e.effective_context_window, 200000, "压缩后窗口必须回落，不能残留峰值")
+        self.assertEqual(e.get_last_prompt_tokens(), 0)
+
+    def test_anchor_uses_actual_plus_delta(self):
+        e = OpenAICompatibleEngine.__new__(OpenAICompatibleEngine)
+        e._model_info = SimpleNamespace(context_window=1000000)
+        e._last_prompt_tokens = 0
+        e._max_prompt_tokens = 0
+        e._actual_token_ratio = None
+        e._window_warned = False
+        msgs = [{"role": "user", "content": "a" * 4000}]
+        e._record_prompt_tokens(50000, msgs, None)
+
+        self.assertEqual(e.estimate_context_tokens(msgs, None), 50000)
+
+        grown = msgs + [{"role": "assistant", "content": "b" * 4000}]
+        delta = _estimate_messages_tokens(grown[1:])
+        self.assertEqual(e.estimate_context_tokens(grown, None), 50000 + delta)
+
+        compacted = [{"role": "user", "content": "c" * 100}]
+        self.assertEqual(
+            e.estimate_context_tokens(compacted, None),
+            _estimate_messages_tokens(compacted),
+        )
+
+        e.reset_last_prompt_tokens()
+        self.assertEqual(
+            e.estimate_context_tokens(grown, None),
+            _estimate_messages_tokens(grown),
+        )
 
     def test_effective_window_no_growth_when_config_larger(self):
         e = OpenAICompatibleEngine.__new__(OpenAICompatibleEngine)

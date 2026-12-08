@@ -201,6 +201,8 @@ class ControlLoop:
             available_tools=state.available_tools,
             total_tokens_used=state.tokens_used,
             token_budget=state.token_budget,
+            context_tokens=int(getattr(state, "context_tokens", 0) or 0),
+            compact_token_threshold=int(getattr(state, "compact_token_threshold", 0) or 0),
             elapsed_ms=state.elapsed_ms,
             user_input=state.user_input,
             last_tool_result=state.last_tool_result,
@@ -284,7 +286,11 @@ class ControlLoop:
         if loop_decision and loop_decision.action == DecisionAction.REDIRECT:
             candidates.add("redirect")
 
-        if "term-002" in term_rules or features.context_saturation >= 0.75:
+        compact_threshold = int(getattr(state, "compact_token_threshold", 0) or 0)
+        if compact_threshold > 0:
+            if int(getattr(state, "context_tokens", 0) or 0) >= compact_threshold:
+                candidates.add("compress")
+        elif "term-002" in term_rules or features.context_saturation >= 0.75:
             candidates.add("compress")
 
         if "term-003" in term_rules:
