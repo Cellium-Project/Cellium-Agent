@@ -484,9 +484,9 @@ class ModelAddScreen(ModalScreen):
 
     STEPS = [
         ("name", "settings.model.name", "my-model", False),
+        ("api_key", "settings.model.api_key", "sk-...", True),
         ("base_url", "settings.model.base_url", "https://api.openai.com/v1", False),
         ("model_id", "settings.model.model", "glm-5.2", False),
-        ("api_key", "settings.model.api_key", "sk-...", True),
         ("context_window", "settings.model.context_window", "200000（留空默认）", False),
     ]
 
@@ -641,7 +641,7 @@ class ModelAddScreen(ModalScreen):
             self.app.notify(self.app.tr("model.context_window_invalid"), severity="warning")
             return
         self._values[key] = value
-        if key == "api_key":
+        if key == "base_url":
             asyncio.create_task(self._try_fetch_endpoint_models())
             return
         if self._step < len(self.STEPS) - 1:
@@ -666,9 +666,9 @@ class ModelAddScreen(ModalScreen):
             pass
         finally:
             self._fetching = False
-        status.update(self.app.tr("model.endpoint_fetch_failed"))
         self._step += 1
         self._render_step()
+        status.update(self.app.tr("model.endpoint_fetch_failed"))
 
     def _fetch_endpoint_models_sync(self) -> list:
         import httpx
@@ -754,14 +754,13 @@ class ModelAddScreen(ModalScreen):
             app.model_name = app._current_model_name()
             app._refresh_status()
             try:
-                app.pop_screen()
-            except Exception:
-                pass
-            try:
-                current_screen = app.screen
                 from app.tui.model_picker import ModelPickerScreen
-                if isinstance(current_screen, ModelPickerScreen):
-                    current_screen._reload_models()
+                for _ in range(3):
+                    if isinstance(app.screen, ModelPickerScreen) or len(app.screen_stack) <= 1:
+                        break
+                    app.pop_screen()
+                if isinstance(app.screen, ModelPickerScreen):
+                    app.screen._reload_models()
             except Exception:
                 pass
             try:
